@@ -1,0 +1,12 @@
+# Local portable C++20 toolchain
+.toolchain/
+
+# Build outputs
+build/
+dist/
+*.exe
+*.o
+*.obj
+*.res
+*.pdb
+*.log
