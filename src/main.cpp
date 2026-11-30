@@ -1,12 +1,20 @@
 #include "app_controller.hpp"
+#include "autostart.hpp"
 #include "config.hpp"
+#include "log.hpp"
 #include "tray_icon.hpp"
 
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
 
+#include <cwchar>
+
 namespace {
+
+constexpr wchar_t kHostWindowClass[] = L"QuickJumpHiddenHostWnd";
+constexpr wchar_t kSingleInstanceMutex[] = L"Local\\QuickJump_SingleInstance_Mutex";
+constexpr UINT kWmSecondInstance = WM_APP + 1;
 
 struct AppContext {
     AppController controller;
@@ -17,14 +25,28 @@ struct AppContext {
 
 void OnStateChanged(void* userData) {
     auto* ctx = reinterpret_cast<AppContext*>(userData);
-    ctx->tray.UpdateState(ctx->controller.Config().showTrayIcon, ctx->controller.IsEnabled());
+    const AppConfig& cfg = ctx->controller.Config();
+    ctx->tray.UpdateState(cfg.showTrayIcon, ctx->controller.IsEnabled(), cfg.jumpActiveHotkey.raw);
+}
+
+void OnNotify(void* userData, const wchar_t* message) {
+    reinterpret_cast<AppContext*>(userData)->tray.Notify(message);
+}
+
+void ShowTrayMenu(AppContext& ctx) {
+    TrayIcon::MenuState state;
+    state.enabled = ctx.controller.IsEnabled();
+    state.autostart = IsAutostartEnabled();
+    state.hasLog = LogEnabled();
+    state.hotkey = ctx.controller.Config().jumpActiveHotkey.raw;
+    ctx.tray.ShowContextMenu(state);
 }
 
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* ctx = reinterpret_cast<AppContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
     if (ctx && ctx->taskbarCreatedMsg != 0 && msg == ctx->taskbarCreatedMsg) {
-        ctx->tray.UpdateState(ctx->controller.Config().showTrayIcon, ctx->controller.IsEnabled());
+        ctx->tray.OnTaskbarCreated();
         return 0;
     }
 
@@ -33,10 +55,22 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (ctx) ctx->controller.OnHotkey(static_cast<int>(wParam));
         return 0;
 
+    case WM_TIMER:
+        if (ctx) ctx->controller.OnTimer(wParam);
+        return 0;
+
+    case kWmSecondInstance:
+        // Launching QuickJump again re-reads the config and confirms it is running.
+        if (ctx) {
+            ctx->controller.ReloadConfig();
+            ctx->tray.Notify(L"QuickJump is already running. Settings reloaded.", false);
+        }
+        return 0;
+
     case TrayIcon::kWmTrayCallback:
         if (!ctx) return 0;
         if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
-            ctx->tray.ShowContextMenu();
+            ShowTrayMenu(*ctx);
         } else if (LOWORD(lParam) == WM_LBUTTONDBLCLK) {
             ctx->controller.SetEnabled(!ctx->controller.IsEnabled());
         }
@@ -48,11 +82,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case TrayIcon::kCmdToggle:
             ctx->controller.SetEnabled(!ctx->controller.IsEnabled());
             break;
+        case TrayIcon::kCmdAutostart:
+            if (!SetAutostartEnabled(!IsAutostartEnabled())) {
+                ctx->tray.Notify(L"Could not change the Start with Windows setting.");
+            }
+            break;
         case TrayIcon::kCmdReload:
             ctx->controller.ReloadConfig();
             break;
         case TrayIcon::kCmdOpenConfig:
             ShellExecuteW(nullptr, L"open", ctx->configPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case TrayIcon::kCmdOpenLog:
+            ShellExecuteW(nullptr, L"open", LogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
         case TrayIcon::kCmdExit:
             DestroyWindow(hwnd);
@@ -64,8 +106,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     case WM_DESTROY:
         if (ctx) {
-            ctx->tray.Destroy();
             ctx->controller.Shutdown();
+            ctx->tray.Destroy();
         }
         PostQuitMessage(0);
         return 0;
@@ -75,32 +117,35 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 }
 
-void EnableDpiAwareness() {
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (!user32) return;
-    // PerMonitorV2 (-4) on Win10 1703+, fallback to Vista/Win7/Win8 SetProcessDPIAware.
-    using SetCtxFn = BOOL(WINAPI*)(HANDLE);
-    auto fn = reinterpret_cast<SetCtxFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
-    if (fn) {
-        if (fn(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4)))) return;
+bool HasArgument(const wchar_t* name) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool found = false;
+    for (int i = 1; argv && i < argc && !found; ++i) {
+        const wchar_t* arg = argv[i];
+        while (*arg == L'-' || *arg == L'/') ++arg;
+        found = _wcsicmp(arg, name) == 0;
     }
-    using SetLegacyDpiFn = BOOL(WINAPI*)();
-    auto fnLegacy = reinterpret_cast<SetLegacyDpiFn>(GetProcAddress(user32, "SetProcessDPIAware"));
-    if (fnLegacy) {
-        fnLegacy();
-    }
+    LocalFree(argv);
+    return found;
 }
 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\QuickJump_SingleInstance_Mutex");
+    // "QuickJump.exe --exit" stops a running instance (handy for updates and scripts).
+    if (HasArgument(L"exit")) {
+        if (HWND running = FindWindowW(kHostWindowClass, nullptr)) PostMessageW(running, WM_CLOSE, 0, 0);
+        return 0;
+    }
+
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, kSingleInstanceMutex);
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (HWND running = FindWindowW(kHostWindowClass, nullptr)) PostMessageW(running, kWmSecondInstance, 0, 0);
         CloseHandle(mutex);
         return 0;
     }
 
-    EnableDpiAwareness();
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(hr)) {
         if (mutex) CloseHandle(mutex);
@@ -111,12 +156,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     wc.cbSize = sizeof(WNDCLASSEXW);
     wc.lpfnWndProc = MainWndProc;
     wc.hInstance = hInst;
-    wc.lpszClassName = L"QuickJumpHiddenHostWnd";
+    wc.lpszClassName = kHostWindowClass;
     RegisterClassExW(&wc);
 
     // Real top-level hidden window (not HWND_MESSAGE) so it receives TaskbarCreated & WM_HOTKEY reliably.
     HWND hwnd = CreateWindowExW(
-        0, wc.lpszClassName, L"QuickJump", 0,
+        WS_EX_TOOLWINDOW, wc.lpszClassName, L"QuickJump", 0,
         0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
 
     if (!hwnd) {
@@ -130,9 +175,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     ctx.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&ctx));
 
-    ctx.controller.SetOnStateChangedCallback(OnStateChanged, &ctx);
-    ctx.controller.Initialize(hwnd, ctx.configPath);
-    ctx.tray.Create(hwnd, hInst, &ctx.controller);
+    ctx.tray.Create(hwnd);
+    AppController::Callbacks callbacks;
+    callbacks.stateChanged = OnStateChanged;
+    callbacks.notify = OnNotify;
+    callbacks.user = &ctx;
+    ctx.controller.Initialize(hwnd, ctx.configPath, callbacks);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

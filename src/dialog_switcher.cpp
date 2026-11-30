@@ -2,23 +2,50 @@
 
 #include <shlobj.h>
 #include <cwchar>
+#include <iterator>
 
 namespace {
 
-std::wstring GetClass(HWND hwnd) {
-    if (!hwnd) return {};
-    wchar_t cls[128] = {};
-    int len = GetClassNameW(hwnd, cls, 127);
-    return len > 0 ? std::wstring(cls, len) : std::wstring{};
+constexpr int kAddressEditId = 0xA205;  // Address band ComboBoxEx32 / ComboBox / Edit
+constexpr int kFilenameComboId = 0x47C; // cmb13: "File name:" (Open dialogs, legacy dialogs)
+constexpr int kFolderEditId = 0x480;    // edt1: "Folder:" box of the modern folder picker
+constexpr int kBrowseTreeId = 0x3741;   // Old-style SHBrowseForFolder tree
+
+constexpr UINT kSendTimeoutMs = 1000;
+
+bool HasClass(HWND hwnd, const wchar_t* cls) {
+    wchar_t buf[64] = {};
+    return hwnd && GetClassNameW(hwnd, buf, static_cast<int>(std::size(buf))) > 0 && wcscmp(buf, cls) == 0;
 }
 
+// Cross-process sends never block indefinitely: a busy or hung target must not freeze QuickJump.
+struct Sender {
+    bool denied = false;
+
+    bool Send(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT timeoutMs = kSendTimeoutMs) {
+        DWORD_PTR result = 0;
+        SetLastError(ERROR_SUCCESS);
+        if (SendMessageTimeoutW(hwnd, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, timeoutMs, &result)) return true;
+        if (GetLastError() == ERROR_ACCESS_DENIED) denied = true;
+        return false;
+    }
+
+    std::wstring GetText(HWND hwnd) {
+        wchar_t buf[1024] = {};
+        if (!Send(hwnd, WM_GETTEXT, std::size(buf), reinterpret_cast<LPARAM>(buf))) return {};
+        return buf;
+    }
+
+    SwitchResult Fail() const { return denied ? SwitchResult::AccessDenied : SwitchResult::Failed; }
+};
+
 std::wstring NormalizeFolderPath(std::wstring path) {
-    while (!path.empty() && (path.back() == L' ' || path.back() == L'\t' || path.back() == L'"')) {
-        path.pop_back();
-    }
-    while (!path.empty() && (path.front() == L' ' || path.front() == L'\t' || path.front() == L'"')) {
-        path.erase(path.begin());
-    }
+    auto junk = [](wchar_t c) { return c == L' ' || c == L'\t' || c == L'"'; };
+    while (!path.empty() && junk(path.back())) path.pop_back();
+    size_t start = 0;
+    while (start < path.size() && junk(path[start])) ++start;
+    path.erase(0, start);
+
     if (path.size() == 2 && path[1] == L':') {
         path.push_back(L'\\');
     } else if (path.size() > 3 && path.back() == L'\\') {
@@ -27,126 +54,105 @@ std::wstring NormalizeFolderPath(std::wstring path) {
     return path;
 }
 
-bool ActivateAddressBar(HWND dlg, HWND addrEdit, HWND breadcrumbTb) {
-    if (!addrEdit) return false;
-    if (IsWindowVisible(addrEdit)) return true;
-
-    if (breadcrumbTb && IsWindow(breadcrumbTb)) {
-        RECT rc{};
-        if (GetClientRect(breadcrumbTb, &rc) && rc.right > rc.left + 8) {
-            LPARAM clickPt = MAKELPARAM(rc.right - 6, (rc.top + rc.bottom) / 2);
-            SendMessageW(breadcrumbTb, WM_LBUTTONDOWN, MK_LBUTTON, clickPt);
-            SendMessageW(breadcrumbTb, WM_LBUTTONUP, 0, clickPt);
-
-            for (int i = 0; i < 12; ++i) {
-                if (IsWindowVisible(addrEdit)) return true;
-                Sleep(5);
-            }
-        }
-    }
-
-    // Fallback: if breadcrumb spans the whole toolbar width, press F4 while dialog is foreground.
-    if (GetForegroundWindow() == dlg) {
-        INPUT inputs[2]{};
-        inputs[0].type = INPUT_KEYBOARD;
-        inputs[0].ki.wVk = VK_F4;
-        inputs[1].type = INPUT_KEYBOARD;
-        inputs[1].ki.wVk = VK_F4;
-        inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        SendInput(2, inputs, sizeof(INPUT));
-
-        for (int i = 0; i < 12; ++i) {
-            if (IsWindowVisible(addrEdit)) return true;
-            Sleep(5);
-        }
-    }
-
-    return IsWindowVisible(addrEdit) != FALSE;
+// Modern dialogs: the address bar edit navigates on Enter even while the breadcrumb is showing.
+// Enter is *sent* straight to the edit; a posted Enter would go through IsDialogMessage,
+// which can press the dialog's default (Save/Open) button instead.
+SwitchResult NavigateViaAddressBar(HWND addressEdit, const std::wstring& path) {
+    Sender s;
+    if (!s.Send(addressEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(path.c_str()))) return s.Fail();
+    if (!s.Send(addressEdit, WM_KEYDOWN, VK_RETURN, 0x001C0001, 3000)) return s.Fail();
+    s.Send(addressEdit, WM_KEYUP, VK_RETURN, 0xC01C0001);
+    return SwitchResult::Ok;
 }
 
-bool SwitchViaFilenameEdit(HWND dlg, HWND fnEdit, const std::wstring& folderPath) {
-    if (!fnEdit || !IsWindow(fnEdit)) return false;
+// Legacy dialogs: typing a folder path into the file name box and pressing OK navigates there.
+// The dialog then restores the name it was *opened* with, so the user's typed name is put back afterwards.
+SwitchResult NavigateViaFilenameBox(HWND dlg, HWND filenameEdit, const std::wstring& path) {
+    if (!filenameEdit || !IsWindow(filenameEdit)) return SwitchResult::Failed;
+    Sender s;
+    std::wstring saved = s.GetText(filenameEdit);
+    if (s.denied) return SwitchResult::AccessDenied;
 
-    int len = GetWindowTextLengthW(fnEdit);
-    std::wstring savedName;
-    if (len > 0 && len < 4096) {
-        savedName.resize(static_cast<size_t>(len) + 1);
-        int copied = GetWindowTextW(fnEdit, savedName.data(), len + 1);
-        savedName.resize(static_cast<size_t>(copied));
+    // Trailing backslash makes the dialog treat the text as a folder to open, never as a file to accept.
+    std::wstring navPath = path;
+    if (navPath.back() != L'\\') navPath.push_back(L'\\');
+    if (!s.Send(filenameEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(navPath.c_str()))) return s.Fail();
+
+    // Posted: if the app shows an unexpected prompt, its modal loop cannot block QuickJump.
+    PostMessageW(dlg, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(dlg, IDOK)));
+
+    std::wstring current = navPath;
+    for (int waited = 0; waited < 500 && current == navPath && IsWindow(filenameEdit); waited += 10) {
+        Sleep(10);
+        current = s.GetText(filenameEdit);
     }
-
-    std::wstring navPath = folderPath;
-    if (!navPath.empty() && navPath.back() != L'\\') {
-        navPath.push_back(L'\\');
+    if (IsWindow(filenameEdit) && current != saved) {
+        s.Send(filenameEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(saved.c_str()));
     }
+    return SwitchResult::Ok;
+}
 
-    SendMessageW(fnEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(navPath.c_str()));
+// BFFM_SETSELECTIONW takes a string pointer, so the path must live in the dialog's own address space.
+SwitchResult SelectInBrowseDialog(HWND dlg, const std::wstring& path) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(dlg, &pid);
+    HANDLE proc = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_WRITE, FALSE, pid);
+    if (!proc) return GetLastError() == ERROR_ACCESS_DENIED ? SwitchResult::AccessDenied : SwitchResult::Failed;
 
-    HWND okBtn = GetDlgItem(dlg, IDOK);
-    SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), reinterpret_cast<LPARAM>(okBtn));
-
-    // Wait briefly for navigation so restoring savedName doesn't race with IDOK handling.
-    for (int i = 0; i < 12; ++i) {
-        Sleep(8);
-        wchar_t cur[64] = {};
-        GetWindowTextW(fnEdit, cur, 63);
-        if (wcscmp(cur, navPath.c_str()) != 0) break;
+    size_t bytes = (path.size() + 1) * sizeof(wchar_t);
+    void* remote = VirtualAllocEx(proc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    SwitchResult result = SwitchResult::Failed;
+    if (remote && WriteProcessMemory(proc, remote, path.c_str(), bytes, nullptr)) {
+        Sender s;
+        if (s.Send(dlg, BFFM_SETSELECTIONW, TRUE, reinterpret_cast<LPARAM>(remote))) {
+            result = SwitchResult::Ok;
+        } else {
+            result = s.Fail();
+            remote = nullptr; // Dialog may still read it later; leaking one page beats crashing the app.
+        }
     }
-
-    if (!savedName.empty()) {
-        SendMessageW(fnEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(savedName.c_str()));
-    } else {
-        SendMessageW(fnEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L""));
-    }
-
-    return true;
+    if (remote) VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
+    CloseHandle(proc);
+    return result;
 }
 
 struct DialogScanCtx {
+    HWND dlg = nullptr;
     bool hasDuiView = false;
-    bool hasBreadcrumb = false;
     bool hasShellDefView = false;
-    bool hasBrowseForFolder = false;
-    HWND addrEdit = nullptr;
-    HWND breadcrumbTb = nullptr;
-    HWND modernFnEdit = nullptr;
-    HWND legacyFnEdit = nullptr;
+    bool hasBrowseTree = false;
+    HWND addressEdit = nullptr;
+    HWND filenameEdit = nullptr;
 };
 
 BOOL CALLBACK EnumDialogChildProc(HWND c, LPARAM lp) {
     auto* s = reinterpret_cast<DialogScanCtx*>(lp);
-    wchar_t cls[128] = {};
-    if (GetClassNameW(c, cls, 127) <= 0) return TRUE;
-    int id = GetDlgCtrlID(c);
+    wchar_t cls[64] = {};
+    if (GetClassNameW(c, cls, static_cast<int>(std::size(cls))) <= 0) return TRUE;
 
     if (wcscmp(cls, L"DUIViewWndClassName") == 0) {
         s->hasDuiView = true;
-    } else if (wcscmp(cls, L"Breadcrumb Parent") == 0) {
-        s->hasBreadcrumb = true;
-        HWND tb = GetWindow(c, GW_CHILD);
-        if (tb && GetClass(tb) == L"ToolbarWindow32") {
-            s->breadcrumbTb = tb;
-        }
     } else if (wcscmp(cls, L"SHELLDLL_DefView") == 0) {
         s->hasShellDefView = true;
     } else if (wcscmp(cls, L"SHBrowseForFolder ShellNameSpace Control") == 0) {
-        s->hasBrowseForFolder = true;
+        s->hasBrowseTree = true;
+    } else if (wcscmp(cls, L"SysTreeView32") == 0 && GetDlgCtrlID(c) == kBrowseTreeId && GetParent(c) == s->dlg) {
+        s->hasBrowseTree = true;
     } else if (wcscmp(cls, L"Edit") == 0) {
-        if (id == 41477) {
-            s->addrEdit = c;
-        } else {
-            HWND p1 = GetParent(c);
-            std::wstring p1cls = GetClass(p1);
-            if (p1cls == L"ComboBox") {
-                HWND p2 = GetParent(p1);
-                std::wstring p2cls = GetClass(p2);
-                if (p2cls == L"FloatNotifySink" && !s->modernFnEdit) {
-                    s->modernFnEdit = c;
-                } else if (p2cls == L"ComboBoxEx32" && !s->legacyFnEdit) {
-                    s->legacyFnEdit = c;
+        int id = GetDlgCtrlID(c);
+        HWND parent = GetParent(c);
+        if (id == kAddressEditId) {
+            s->addressEdit = c;
+        } else if (!s->filenameEdit) {
+            if (parent == s->dlg && id == kFolderEditId) {
+                s->filenameEdit = c; // Folder picker / old-style edt1
+            } else if (HasClass(parent, L"ComboBox")) {
+                HWND grand = GetParent(parent);
+                if (HasClass(grand, L"FloatNotifySink") ||                                     // Modern Save
+                    (HasClass(grand, L"ComboBoxEx32") && GetDlgCtrlID(grand) == kFilenameComboId) || // Open / legacy
+                    (grand == s->dlg && GetDlgCtrlID(parent) == kFilenameComboId)) {
+                    s->filenameEdit = c;
                 }
-            } else if (id == 0x047C && !s->legacyFnEdit) {
-                s->legacyFnEdit = c;
             }
         }
     }
@@ -155,26 +161,29 @@ BOOL CALLBACK EnumDialogChildProc(HWND c, LPARAM lp) {
 
 } // namespace
 
+bool DialogSwitcher::IsDialogWindow(HWND hwnd) {
+    return HasClass(hwnd, L"#32770");
+}
+
 DialogControls DialogSwitcher::InspectDialog(HWND hwnd) {
     DialogControls info;
-    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return info;
-    if (GetClass(hwnd) != L"#32770") return info;
+    if (!IsDialogWindow(hwnd) || !IsWindowVisible(hwnd)) return info;
 
+    // Class names, IDs and parents only: no messages are sent, so this never blocks on the dialog's app.
     DialogScanCtx ctx;
+    ctx.dlg = hwnd;
     EnumChildWindows(hwnd, EnumDialogChildProc, reinterpret_cast<LPARAM>(&ctx));
 
-    if (ctx.hasBrowseForFolder) {
+    if (ctx.hasBrowseTree) {
         info.kind = DialogKind::BrowseForFolder;
-    } else if (ctx.hasDuiView && (ctx.hasBreadcrumb || ctx.hasShellDefView)) {
+    } else if (ctx.hasDuiView && (ctx.addressEdit || ctx.hasShellDefView)) {
         info.kind = DialogKind::ModernFileDialog;
-        info.addrEdit = ctx.addrEdit;
-        info.breadcrumbToolbar = ctx.breadcrumbTb;
-        info.filenameEdit = ctx.modernFnEdit ? ctx.modernFnEdit : ctx.legacyFnEdit;
-    } else if (!ctx.hasDuiView && ctx.hasShellDefView && ctx.legacyFnEdit) {
+        info.addressEdit = ctx.addressEdit;
+        info.filenameEdit = ctx.filenameEdit;
+    } else if (!ctx.hasDuiView && ctx.hasShellDefView && ctx.filenameEdit) {
         info.kind = DialogKind::LegacyFileDialog;
-        info.filenameEdit = ctx.legacyFnEdit;
+        info.filenameEdit = ctx.filenameEdit;
     }
-
     return info;
 }
 
@@ -182,42 +191,29 @@ bool DialogSwitcher::IsFileDialog(HWND hwnd) {
     return InspectDialog(hwnd).kind != DialogKind::None;
 }
 
-bool DialogSwitcher::SwitchFolder(HWND dlg, const std::wstring& folderPath, bool focusFilenameAfterJump) {
-    if (folderPath.empty()) return false;
+SwitchResult DialogSwitcher::SwitchFolder(HWND dlg, const std::wstring& folderPath, bool focusFilenameAfterJump) {
     std::wstring normalized = NormalizeFolderPath(folderPath);
-    if (normalized.empty()) return false;
+    if (normalized.empty()) return SwitchResult::Failed;
 
     DialogControls ctrl = InspectDialog(dlg);
-    if (ctrl.kind == DialogKind::None) return false;
-
-    if (ctrl.kind == DialogKind::BrowseForFolder) {
-        SendMessageW(dlg, BFFM_SETSELECTIONW, TRUE, reinterpret_cast<LPARAM>(normalized.c_str()));
-        return true;
+    SwitchResult result = SwitchResult::NotFileDialog;
+    switch (ctrl.kind) {
+    case DialogKind::BrowseForFolder:
+        return SelectInBrowseDialog(dlg, normalized);
+    case DialogKind::ModernFileDialog:
+        result = ctrl.addressEdit ? NavigateViaAddressBar(ctrl.addressEdit, normalized)
+                                  : NavigateViaFilenameBox(dlg, ctrl.filenameEdit, normalized);
+        break;
+    case DialogKind::LegacyFileDialog:
+        result = NavigateViaFilenameBox(dlg, ctrl.filenameEdit, normalized);
+        break;
+    case DialogKind::None:
+        return SwitchResult::NotFileDialog;
     }
 
-    if (ctrl.kind == DialogKind::ModernFileDialog && ctrl.addrEdit) {
-        if (ActivateAddressBar(dlg, ctrl.addrEdit, ctrl.breadcrumbToolbar)) {
-            SendMessageW(ctrl.addrEdit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(normalized.c_str()));
-            PostMessageW(ctrl.addrEdit, WM_KEYDOWN, VK_RETURN, 0);
-            PostMessageW(ctrl.addrEdit, WM_KEYUP, VK_RETURN, 0);
-
-            // Wait briefly for address edit to commit and hide.
-            for (int i = 0; i < 16; ++i) {
-                Sleep(5);
-                if (!IsWindowVisible(ctrl.addrEdit)) break;
-            }
-
-            if (focusFilenameAfterJump && ctrl.filenameEdit && IsWindow(ctrl.filenameEdit)) {
-                PostMessageW(dlg, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(ctrl.filenameEdit), TRUE);
-            }
-            return true;
-        }
-    }
-
-    // Legacy dialog or modern dialog fallback without reachable address bar.
-    bool ok = SwitchViaFilenameEdit(dlg, ctrl.filenameEdit, normalized);
-    if (ok && focusFilenameAfterJump && ctrl.filenameEdit && IsWindow(ctrl.filenameEdit)) {
+    // Only when the dialog is active: otherwise its own activation logic restores the previous focus anyway.
+    if (result == SwitchResult::Ok && focusFilenameAfterJump && ctrl.filenameEdit && GetForegroundWindow() == dlg) {
         PostMessageW(dlg, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(ctrl.filenameEdit), TRUE);
     }
-    return ok;
+    return result;
 }

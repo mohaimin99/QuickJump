@@ -1,10 +1,8 @@
 #include "config.hpp"
 
-#include <algorithm>
+#include <cstring>
+#include <cwchar>
 #include <cwctype>
-#include <fstream>
-#include <sstream>
-#include <vector>
 
 namespace {
 
@@ -17,9 +15,7 @@ std::wstring Trim(const std::wstring& s) {
 }
 
 std::wstring ToLower(std::wstring s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) {
-        return static_cast<wchar_t>(towlower(c));
-    });
+    for (wchar_t& c : s) c = static_cast<wchar_t>(towlower(c));
     return s;
 }
 
@@ -32,51 +28,61 @@ bool ParseBool(const std::wstring& s, bool fallback) {
 
 DWORD ParseDword(const std::wstring& s, DWORD fallback) {
     std::wstring t = Trim(s);
-    if (t.empty()) return fallback;
-    try {
-        unsigned long v = std::stoul(t);
-        return static_cast<DWORD>(v);
-    } catch (...) {
-        return fallback;
-    }
+    if (t.empty() || !iswdigit(t[0])) return fallback;
+    wchar_t* end = nullptr;
+    unsigned long v = wcstoul(t.c_str(), &end, 10);
+    return (end && *end == L'\0') ? static_cast<DWORD>(v) : fallback;
 }
 
-UINT ParseKeyToken(const std::wstring& token) {
-    std::wstring low = ToLower(Trim(token));
+bool AllDigits(const std::wstring& s, size_t from) {
+    if (from >= s.size()) return false;
+    for (size_t i = from; i < s.size(); ++i) {
+        if (!iswdigit(s[i])) return false;
+    }
+    return true;
+}
+
+UINT ParseKeyToken(const std::wstring& low) {
     if (low.empty()) return 0;
 
     if (low.size() == 1) {
         wchar_t ch = low[0];
         if (ch >= L'a' && ch <= L'z') return static_cast<UINT>(L'A' + (ch - L'a'));
         if (ch >= L'0' && ch <= L'9') return static_cast<UINT>(ch);
-        SHORT vkScan = VkKeyScanW(ch);
+        SHORT vkScan = VkKeyScanW(ch); // Punctuation keys of the current keyboard layout
         if (vkScan != -1) return static_cast<UINT>(LOBYTE(vkScan));
+        return 0;
     }
 
-    if (low[0] == L'f' && low.size() >= 2 && low.size() <= 3) {
-        bool allDigits = std::all_of(low.begin() + 1, low.end(), iswdigit);
-        if (allDigits) {
-            int fnum = std::stoi(low.substr(1));
-            if (fnum >= 1 && fnum <= 24) return static_cast<UINT>(VK_F1 + (fnum - 1));
+    if (low[0] == L'f' && low.size() <= 3 && AllDigits(low, 1)) {
+        long fnum = wcstol(low.c_str() + 1, nullptr, 10);
+        if (fnum >= 1 && fnum <= 24) return static_cast<UINT>(VK_F1 + (fnum - 1));
+        return 0;
+    }
+
+    for (const wchar_t* prefix : {L"numpad", L"num"}) {
+        size_t n = wcslen(prefix);
+        if (low.size() == n + 1 && low.compare(0, n, prefix) == 0 && AllDigits(low, n)) {
+            return static_cast<UINT>(VK_NUMPAD0 + (low[n] - L'0'));
         }
     }
 
-    if (low == L"space") return VK_SPACE;
-    if (low == L"tab") return VK_TAB;
-    if (low == L"enter" || low == L"return") return VK_RETURN;
-    if (low == L"esc" || low == L"escape") return VK_ESCAPE;
-    if (low == L"backspace" || low == L"back") return VK_BACK;
-    if (low == L"insert" || low == L"ins") return VK_INSERT;
-    if (low == L"delete" || low == L"del") return VK_DELETE;
-    if (low == L"home") return VK_HOME;
-    if (low == L"end") return VK_END;
-    if (low == L"pageup" || low == L"pgup") return VK_PRIOR;
-    if (low == L"pagedown" || low == L"pgdn") return VK_NEXT;
-    if (low == L"left") return VK_LEFT;
-    if (low == L"right") return VK_RIGHT;
-    if (low == L"up") return VK_UP;
-    if (low == L"down") return VK_DOWN;
-
+    struct Named { const wchar_t* name; UINT vk; };
+    static constexpr Named kNamed[] = {
+        {L"space", VK_SPACE},     {L"tab", VK_TAB},         {L"enter", VK_RETURN},
+        {L"return", VK_RETURN},   {L"esc", VK_ESCAPE},      {L"escape", VK_ESCAPE},
+        {L"backspace", VK_BACK},  {L"back", VK_BACK},       {L"insert", VK_INSERT},
+        {L"ins", VK_INSERT},      {L"delete", VK_DELETE},   {L"del", VK_DELETE},
+        {L"home", VK_HOME},       {L"end", VK_END},         {L"pageup", VK_PRIOR},
+        {L"pgup", VK_PRIOR},      {L"pagedown", VK_NEXT},   {L"pgdn", VK_NEXT},
+        {L"left", VK_LEFT},       {L"right", VK_RIGHT},     {L"up", VK_UP},
+        {L"down", VK_DOWN},       {L"pause", VK_PAUSE},     {L"apps", VK_APPS},
+        {L"menu", VK_APPS},       {L"numpadadd", VK_ADD},   {L"numpadsub", VK_SUBTRACT},
+        {L"numpadmult", VK_MULTIPLY}, {L"numpaddiv", VK_DIVIDE},
+    };
+    for (const Named& n : kNamed) {
+        if (low == n.name) return n.vk;
+    }
     return 0;
 }
 
@@ -86,25 +92,45 @@ std::wstring ReadIniString(const std::wstring& file, const wchar_t* section, con
     return buf;
 }
 
+void ReadHotkey(const std::wstring& file, const wchar_t* key, const wchar_t* defVal, HotkeySpec& target, std::wstring& problems) {
+    std::wstring text = ReadIniString(file, L"Hotkeys", key, defVal);
+    HotkeySpec parsed;
+    if (ParseHotkeyString(text, parsed)) {
+        target = parsed;
+        return;
+    }
+    if (!problems.empty()) problems += L"\n";
+    problems += key;
+    problems += L"=";
+    problems += Trim(text);
+    problems += L" is not a valid hotkey";
+}
+
 void WriteDefaultConfig(const std::wstring& path) {
-    // Write UTF-8 (ASCII-compatible) INI file with clear defaults.
+    // ASCII content keeps the file valid for GetPrivateProfileString in any editor encoding.
+    // The leading comment line also absorbs a UTF-8 BOM if an editor adds one.
     HANDLE hFile = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return;
 
     const char* content =
         "; QuickJump configuration file\r\n"
-        "; Reload via tray menu or reload_config hotkey.\r\n\r\n"
+        "; Changes are applied automatically when this file is saved.\r\n\r\n"
         "[General]\r\n"
-        "; Click an Explorer window/tab, then click a File Dialog to jump automatically\r\n"
+        "; Click an Explorer window/tab, then click back on a File Dialog to jump there\r\n"
         "click_switch=true\r\n"
         "; Show minimal tray icon (set false for headless mode)\r\n"
         "show_tray_icon=true\r\n"
-        "; Restore keyboard focus to File Name input after jumping\r\n"
+        "; Move keyboard focus to the File Name box after jumping\r\n"
         "focus_filename_after_jump=true\r\n"
-        "; Max ms between clicking Explorer and clicking File Dialog (0 = unlimited)\r\n"
-        "click_switch_timeout_ms=0\r\n\r\n"
+        "; Max ms between clicking Explorer and clicking the File Dialog (0 = unlimited)\r\n"
+        "click_switch_timeout_ms=0\r\n"
+        "; Pressing jump_active again in the same dialog cycles through all open Explorer folders/tabs\r\n"
+        "cycle_on_repeat=true\r\n"
+        "; Write diagnostics to quickjump.log beside QuickJump.exe\r\n"
+        "debug_log=false\r\n\r\n"
         "[Hotkeys]\r\n"
-        "; Context hotkey active only while a File Dialog is focused\r\n"
+        "; Examples: Ctrl+G, Ctrl+Shift+J, Alt+Down, Win+F2, Ctrl+Num5\r\n"
+        "; Active only while a File Dialog is focused, so it never hijacks other apps\r\n"
         "jump_active=Ctrl+G\r\n"
         "; Optional global hotkeys (leave empty to disable)\r\n"
         "toggle_enabled=\r\n"
@@ -117,18 +143,24 @@ void WriteDefaultConfig(const std::wstring& path) {
 
 } // namespace
 
-std::wstring GetConfigFilePath() {
-    wchar_t exePath[MAX_PATH] = {};
-    DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::wstring path(exePath, len);
-    size_t slash = path.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) {
-        path.resize(slash + 1);
-    } else {
-        path.clear();
+std::wstring GetExeDirectory() {
+    std::wstring path(MAX_PATH, L'\0');
+    for (;;) {
+        DWORD len = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        if (len == 0) return {};
+        if (len < path.size()) {
+            path.resize(len);
+            break;
+        }
+        path.resize(path.size() * 2);
     }
-    path += L"quickjump.ini";
+    size_t slash = path.find_last_of(L"\\/");
+    path.resize(slash == std::wstring::npos ? 0 : slash + 1);
     return path;
+}
+
+std::wstring GetConfigFilePath() {
+    return GetExeDirectory() + L"quickjump.ini";
 }
 
 bool ParseHotkeyString(const std::wstring& text, HotkeySpec& out) {
@@ -136,13 +168,14 @@ bool ParseHotkeyString(const std::wstring& text, HotkeySpec& out) {
     std::wstring trimmed = Trim(text);
     if (trimmed.empty()) return true; // Intentionally disabled
 
-    std::wstringstream ss(trimmed);
-    std::wstring part;
     UINT mods = MOD_NOREPEAT;
     UINT vk = 0;
-
-    while (std::getline(ss, part, L'+')) {
-        std::wstring tok = ToLower(Trim(part));
+    size_t start = 0;
+    while (start <= trimmed.size()) {
+        size_t plus = trimmed.find(L'+', start);
+        if (plus == std::wstring::npos) plus = trimmed.size();
+        std::wstring tok = ToLower(Trim(trimmed.substr(start, plus - start)));
+        start = plus + 1;
         if (tok.empty()) continue;
 
         if (tok == L"ctrl" || tok == L"control") {
@@ -154,9 +187,9 @@ bool ParseHotkeyString(const std::wstring& text, HotkeySpec& out) {
         } else if (tok == L"win" || tok == L"super") {
             mods |= MOD_WIN;
         } else {
-            UINT parsedVk = ParseKeyToken(tok);
-            if (parsedVk == 0) return false;
-            vk = parsedVk;
+            if (vk != 0) return false; // Only one non-modifier key allowed
+            vk = ParseKeyToken(tok);
+            if (vk == 0) return false;
         }
     }
 
@@ -176,23 +209,13 @@ AppConfig LoadOrCreateConfig(const std::wstring& path) {
     cfg.clickSwitch = ParseBool(ReadIniString(path, L"General", L"click_switch", L"true"), true);
     cfg.showTrayIcon = ParseBool(ReadIniString(path, L"General", L"show_tray_icon", L"true"), true);
     cfg.focusFilenameAfterJump = ParseBool(ReadIniString(path, L"General", L"focus_filename_after_jump", L"true"), true);
+    cfg.cycleOnRepeat = ParseBool(ReadIniString(path, L"General", L"cycle_on_repeat", L"true"), true);
+    cfg.debugLog = ParseBool(ReadIniString(path, L"General", L"debug_log", L"false"), false);
     cfg.clickSwitchTimeoutMs = ParseDword(ReadIniString(path, L"General", L"click_switch_timeout_ms", L"0"), 0);
 
-    HotkeySpec parsed;
-    std::wstring jumpStr = ReadIniString(path, L"Hotkeys", L"jump_active", L"Ctrl+G");
-    if (ParseHotkeyString(jumpStr, parsed)) {
-        cfg.jumpActiveHotkey = parsed;
-    }
-
-    std::wstring toggleStr = ReadIniString(path, L"Hotkeys", L"toggle_enabled", L"");
-    if (ParseHotkeyString(toggleStr, parsed)) {
-        cfg.toggleEnabledHotkey = parsed;
-    }
-
-    std::wstring reloadStr = ReadIniString(path, L"Hotkeys", L"reload_config", L"");
-    if (ParseHotkeyString(reloadStr, parsed)) {
-        cfg.reloadConfigHotkey = parsed;
-    }
+    ReadHotkey(path, L"jump_active", L"Ctrl+G", cfg.jumpActiveHotkey, cfg.problems);
+    ReadHotkey(path, L"toggle_enabled", L"", cfg.toggleEnabledHotkey, cfg.problems);
+    ReadHotkey(path, L"reload_config", L"", cfg.reloadConfigHotkey, cfg.problems);
 
     return cfg;
 }
